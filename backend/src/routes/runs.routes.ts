@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { FilterQuery } from "mongoose";
 import { asyncHandler } from "../middleware/asyncHandler";
 import { HttpError } from "../middleware/errorHandler";
+import { requireAuth, requireApproved } from "../middleware/auth";
 import { TestRunModel, type TestRun } from "../models/testRun.model";
 
 const MAX_LIMIT = 200;
@@ -26,6 +27,8 @@ function escapeRegex(input: string): string {
 }
 
 export const runsRouter = Router();
+
+runsRouter.use(requireAuth, requireApproved);
 
 runsRouter.get(
   "/",

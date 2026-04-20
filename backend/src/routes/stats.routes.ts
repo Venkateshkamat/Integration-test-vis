@@ -1,8 +1,11 @@
 import { Router } from "express";
 import { asyncHandler } from "../middleware/asyncHandler";
+import { requireAuth, requireApproved } from "../middleware/auth";
 import { TestRunModel } from "../models/testRun.model";
 
 export const statsRouter = Router();
+
+statsRouter.use(requireAuth, requireApproved);
 
 statsRouter.get(
   "/",

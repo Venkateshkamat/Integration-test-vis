@@ -2,8 +2,8 @@
 
 A MERN monorepo for ingesting and visualizing integration-test runs.
 
-- **Backend** — TypeScript + Express + Mongoose (MongoDB). Ingests batches of step results via an `x-api-key` protected endpoint, stores one document per `run_id`, and exposes read/aggregate endpoints for the dashboard. Hardened with `helmet`, per-route `express-rate-limit`, structured `pino` logs, input validation, and timing-safe API-key comparison.
-- **Frontend** — Vite + React + TypeScript + Tailwind + Zustand + Recharts + sonner. Dashboard with three charts + filterable runs table + run-detail page with per-chip grouping and collapsible `stdout` / `error` panes.
+- **Backend** — TypeScript + Express + Mongoose (MongoDB). JWT-authenticated API (httpOnly cookie or `Authorization: Bearer`). Signup → admin approval → access. Stores one document per `run_id`, exposes read/aggregate endpoints for the dashboard, and records every login attempt. Hardened with `helmet`, per-route `express-rate-limit`, structured `pino` logs, bcrypt (cost 12) password hashing, strict input validation, SameSite=Strict Secure httpOnly cookies, and admin-bootstrap from env vars.
+- **Frontend** — Vite + React + TypeScript + Tailwind + Zustand + Recharts + sonner. Login / signup / pending flow, dashboard with three charts + filterable runs table + run-detail page, and an admin tab for approving/rejecting/deleting users and reviewing login activity.
 
 In production the backend serves the built frontend as static files + SPA fallback, so the whole app runs on one URL.
 
@@ -29,13 +29,18 @@ Copy `.env.example` to `.env` at the repo root and fill in:
 
 ```bash
 MONGODB_URI=mongodb+srv://user:pass@cluster.mongodb.net/integration_test_vis
-INGEST_API_KEY=<long random string>    # required, protects POST /api/results
+JWT_SECRET=<long random string, 32+ chars>   # required in production
+ADMIN_EMAIL=you@example.com                   # initial admin seed
+ADMIN_PASSWORD=<12+ chars>                    # initial admin seed
 NODE_ENV=development
 PORT=4000
-CLIENT_URL=http://localhost:5173       # used for dev-time CORS
+CLIENT_URL=http://localhost:5173              # used for dev-time CORS
+RUN_RETENTION_DAYS=90
 ```
 
-`INGEST_API_KEY` must be a strong random string (min 24 chars in production, enforced at startup). The server compares it using a constant-time function.
+**Admin bootstrap.** On startup, if no admin exists in the database, the server seeds one from `ADMIN_EMAIL` + `ADMIN_PASSWORD`. If an admin already exists, those env vars are ignored (changing the admin's password through env is not supported — do it via the admin UI once we add a change-password flow, or directly in Mongo). To rotate: delete the admin doc and redeploy.
+
+**JWT secret.** Must be at least 32 chars in production (enforced at startup). Rotating it logs everyone out.
 
 ### Retention
 
@@ -63,34 +68,47 @@ npm run dev --prefix frontend
 
 ## Posting test results
 
-Each ingest request is a JSON **array** of step objects matching `example.json`. Records are grouped by `run_id` and upserted; the same run can be pushed incrementally.
+All data routes now require an **approved user session** (JWT). For a CI test runner:
+
+1. Create an account via the signup page (or `POST /api/auth/signup`).
+2. Log in as admin and approve that account.
+3. From the runner, log in with `curl --cookie-jar` and reuse the cookie on subsequent calls:
 
 ```bash
-curl -X POST http://localhost:4000/api/results \
+curl -c cookies.txt -X POST https://<app>/api/auth/login \
   -H "Content-Type: application/json" \
-  -H "x-api-key: $INGEST_API_KEY" \
+  -d '{"email":"ci@example.com","password":"..."}'
+
+curl -b cookies.txt -X POST https://<app>/api/results \
+  -H "Content-Type: application/json" \
   --data-binary @example.json
 ```
 
-Response:
+Alternatively, if your runner prefers a bearer token, extract the JWT from the `Set-Cookie` header of the login response and send it as `Authorization: Bearer <token>` — both work.
 
-```json
-{ "runsUpdated": 1, "totalStepsAdded": 9, "results": [ ... ] }
-```
+Records are grouped by `run_id` and upserted; the same run can be pushed incrementally.
 
-Limits: max 10,000 items per request, 10 MB body, 500 000 chars per `stdout`/`error`, 120 ingest requests/min per IP.
+Limits: max 10,000 items per request, 10 MB body, 500 000 chars per `stdout`/`error`, 240 ingest requests/min per IP.
 
 ## API
 
-| Method | Path                  | Auth          | Description                                                   |
-| ------ | --------------------- | ------------- | ------------------------------------------------------------- |
-| GET    | `/api/health`         | —             | Health probe                                                  |
-| POST   | `/api/results`        | `x-api-key`   | Ingest a batch of step objects                                |
-| GET    | `/api/runs`           | —             | Paginated run summaries. Query: `chip`, `status`, `step`, `from`, `to`, `q`, `page`, `limit` |
-| GET    | `/api/runs/:runId`    | —             | Full run with all steps (`stdout`/`error` included)           |
-| GET    | `/api/stats`          | —             | Runs-over-time, failure rate per chip, avg duration per step  |
+| Method | Path                          | Auth                 | Description                                                   |
+| ------ | ----------------------------- | -------------------- | ------------------------------------------------------------- |
+| GET    | `/api/health`                 | —                    | Health probe                                                  |
+| POST   | `/api/auth/signup`            | —                    | Create a pending account                                      |
+| POST   | `/api/auth/login`             | —                    | Log in; sets httpOnly cookie                                  |
+| POST   | `/api/auth/logout`            | —                    | Clears the auth cookie                                        |
+| GET    | `/api/auth/me`                | session              | Returns the current user                                      |
+| POST   | `/api/results`                | approved user        | Ingest a batch of step objects                                |
+| GET    | `/api/runs`                   | approved user        | Paginated run summaries                                       |
+| GET    | `/api/runs/:runId`            | approved user        | Full run with all steps                                       |
+| GET    | `/api/stats`                  | approved user        | Aggregations for the dashboard                                |
+| GET    | `/api/admin/users`            | admin                | List all users                                                |
+| PATCH  | `/api/admin/users/:id`        | admin                | Set user status to `approved` or `rejected`                   |
+| DELETE | `/api/admin/users/:id`        | admin                | Delete a user (not self, not last admin)                      |
+| GET    | `/api/admin/login-events`     | admin                | Recent login attempts                                         |
 
-Read endpoints are rate-limited at 300 req/min per IP.
+Read endpoints are rate-limited at 300 req/min per IP. Login is capped at 10/min, signup at 5/min per IP.
 
 ## Testing
 
@@ -111,9 +129,14 @@ npm start        # node backend/dist/index.js, serves frontend/dist
 
 - **Build command**: `npm run build`
 - **Start command**: `npm start`
-- **Environment**: `NODE_ENV=production`, `MONGODB_URI`, `INGEST_API_KEY` (Render injects `PORT`).
-- Set the service to a single web service. The backend serves the built frontend from `frontend/dist` with SPA fallback.
-
-## Non-goals (v1)
-
-No user auth, no realtime push (dashboard polls + manual refresh), no full-text search across `stdout`, no file uploads.
+- **Health check path**: `/api/health`
+- **Environment variables**:
+  - `NODE_ENV=production`
+  - `MONGODB_URI` (e.g. MongoDB Atlas)
+  - `JWT_SECRET` (32+ chars; generate with `openssl rand -base64 48`)
+  - `ADMIN_EMAIL` (seed admin on first boot)
+  - `ADMIN_PASSWORD` (12+ chars)
+  - `RUN_RETENTION_DAYS` (optional, defaults to 90)
+  - Render injects `PORT` automatically. `CLIENT_URL` is not needed in production.
+- Single web service — the backend serves the built frontend from `frontend/dist` with SPA fallback, so API and UI share one URL.
+- On first boot the server seeds an admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`. After that, change the admin password only through the DB until a change-password flow exists.

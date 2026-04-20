@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import compression from "compression";
+import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
 import pinoHttp from "pino-http";
 import path from "node:path";
@@ -10,6 +11,8 @@ import { logger } from "./config/logger";
 import { resultsRouter } from "./routes/results.routes";
 import { runsRouter } from "./routes/runs.routes";
 import { statsRouter } from "./routes/stats.routes";
+import { authRouter } from "./routes/auth.routes";
+import { adminRouter } from "./routes/admin.routes";
 import { errorHandler } from "./middleware/errorHandler";
 
 export function createApp(): Express {
@@ -38,10 +41,11 @@ export function createApp(): Express {
   app.use(
     cors({
       origin: isProduction ? false : env.CLIENT_URL,
-      credentials: false,
+      credentials: true,
     }),
   );
   app.use(express.json({ limit: "10mb" }));
+  app.use(cookieParser());
   app.use(
     pinoHttp({
       logger,
@@ -65,6 +69,8 @@ export function createApp(): Express {
   });
 
   app.use("/api", apiLimiter);
+  app.use("/api/auth", authRouter);
+  app.use("/api/admin", adminRouter);
   app.use("/api/results", resultsRouter);
   app.use("/api/runs", runsRouter);
   app.use("/api/stats", statsRouter);
